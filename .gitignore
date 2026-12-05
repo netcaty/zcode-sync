@@ -13,3 +13,6 @@ wb-token-export/*.json
 
 # 工作区本地配置/记忆
 .workbuddy/
+
+# magpie/zcode 本地导出的 token 快照（含明文凭据，绝不入库）
+zcode.json
