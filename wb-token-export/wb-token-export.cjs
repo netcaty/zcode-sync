@@ -231,23 +231,73 @@ function shallowScan() {
 }
 
 /**
+ * 安装根目录下的 `versions\<ver>\WorkBuddy-app.exe` 才是真正的 Electron 主程序。
+ * 根目录的 `WorkBuddy.exe` 只是启动壳：它往 stdout 打 activation-log，再把参数
+ * 转给子进程，父进程拿不到子进程的 stdout。取密钥必须用前者。
+ */
+function versionedAppExes(exe) {
+  const versionsDir = path.join(path.dirname(exe), 'versions');
+  let versions;
+  try {
+    versions = fs.readdirSync(versionsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+  } catch {
+    return []; // 本身就是版本目录里的 exe，或布局不同
+  }
+  const rank = (name) => name.split(/[.\-_]/).map((n) => Number.parseInt(n, 10) || 0);
+  const newestFirst = (a, b) => {
+    const x = rank(a);
+    const y = rank(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
+      const diff = (y[i] || 0) - (x[i] || 0);
+      if (diff) return diff;
+    }
+    return 0;
+  };
+  const out = [];
+  for (const dir of versions.map((d) => d.name).sort(newestFirst)) {
+    const full = path.join(versionsDir, dir);
+    let files;
+    try {
+      files = fs.readdirSync(full);
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      if (/-app\.exe$/i.test(f)) out.push(path.join(full, f));
+    }
+  }
+  return out;
+}
+
+/**
  * 机器上可能并存多个 build（国内版 / 国际版），密钥未必相同 —— 全部列出来，
- * 由调用方按信封 keyId 认准写文件的那一个。
+ * 由调用方按信封 keyId 认准写文件的那一个。每个安装里真程序排在启动壳前面。
  */
 function listExes(explicit) {
+  let found;
   if (explicit) {
     if (!fs.existsSync(explicit)) throw new Error(`指定的可执行文件不存在：${explicit}`);
-    return [explicit];
+    found = [explicit];
+  } else {
+    found = candidatesFromRoots().filter((p) => fs.existsSync(p));
+    if (!found.length) found = shallowScan();
   }
-  const staticHits = candidatesFromRoots().filter((p) => fs.existsSync(p));
-  if (staticHits.length) return [...new Set(staticHits)];
-  return [...new Set(shallowScan())];
+  const out = [];
+  for (const exe of found) {
+    out.push(...versionedAppExes(exe));
+    out.push(exe);
+  }
+  return [...new Set(out)];
 }
 
 // ── 从客户端取 AtRest 密钥 ───────────────────────────────────────────────
 
 /**
- * 让客户端以纯 Node 模式跑一行脚本，把密钥载荷打出来。
+ * 让客户端以纯 Node 模式跑一行脚本，把密钥载荷写到临时文件。
+ *
+ * 为什么不用 stdout：5.12 起根目录的启动壳会先往 stdout 打
+ * `activation-log launch version=… pendingRevision=…`，payload 混在日志里就没法
+ * JSON.parse 了。写文件可以让日志爱打多少打多少。
  *
  * 两个必须注意的点：
  *   ① 必须 spawnSync + stdio[0]='ignore'。Windows 上用 execFileSync 启动 Electron
@@ -255,23 +305,62 @@ function listExes(explicit) {
  *   ② ELECTRON_RUN_AS_NODE=1，否则会真的把 GUI 拉起来。
  */
 function fetchKeyPayload(exe) {
-  const code = "try{process.stdout.write(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet())}"
-    + 'catch(e){process.exitCode=3;process.stderr.write(String((e&&e.message)||e))}';
-  const res = spawnSync(exe, ['-e', code], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    stdio: ['ignore', 'pipe', 'pipe'], // ← 不能省
-    encoding: 'utf8',
-    timeout: KEY_FETCH_TIMEOUT_MS,
-    maxBuffer: 4 * 1024 * 1024,
-    windowsHide: true,
-  });
-  if (res.error) throw new Error(`启动客户端取密钥失败：${res.error.message}`);
-  if (res.status !== 0) {
-    throw new Error(`客户端拒绝交出密钥：${(res.stderr || '').trim() || `退出码 ${res.status}`}`);
+  const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const outFile = path.join(os.tmpdir(), `wb-atrest-${nonce}.json`);
+  const errFile = `${outFile}.err`;
+  const code = [
+    "const fs=require('node:fs');",
+    `const out=${JSON.stringify(outFile)};`,
+    'try{',
+    "const v=process._linkedBinding('electron_browser_workbuddy_storage').loggerGet();",
+    "fs.writeFileSync(out,typeof v==='string'?v:JSON.stringify(v),{encoding:'utf8',mode:0o600});",
+    `}catch(e){fs.writeFileSync(${JSON.stringify(errFile)},String((e&&e.message)||e));process.exitCode=3}`,
+  ].join('');
+  try {
+    const res = spawnSync(exe, ['-e', code], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'], // ← 不能省
+      encoding: 'utf8',
+      timeout: KEY_FETCH_TIMEOUT_MS,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    });
+    if (res.error) throw new Error(`启动客户端取密钥失败：${res.error.message}`);
+
+    const written = readNewFile(outFile);
+    if (written) return written;
+
+    const refused = readNewFile(errFile);
+    if (refused) throw new Error(`客户端拒绝交出密钥：${refused}`);
+    if (res.status !== 0) {
+      const said = (res.stderr || '').trim() || `退出码 ${res.status}`;
+      throw new Error(`客户端拒绝交出密钥：${said}`);
+    }
+    // 兜底：万一某个版本仍只肯走 stdout，从日志里捞 JSON
+    if (extractJsonObject(res.stdout)) return res.stdout;
+    const noise = (res.stdout || '').trim().slice(0, 60);
+    throw new Error(`客户端没有返回密钥载荷${noise ? `（stdout：${noise}…）` : ''}`);
+  } finally {
+    for (const f of [outFile, errFile]) {
+      try {
+        fs.unlinkSync(f);
+      } catch { /* 没写出来就不用删 */ }
+    }
   }
-  const text = (res.stdout || '').trim();
-  if (!text) throw new Error('客户端没有返回密钥载荷');
-  return text;
+}
+
+/** 启动壳是异步转给子进程的，文件可能晚一点才落盘 —— 短暂轮询。 */
+function readNewFile(file, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  const tick = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim();
+      if (text) return text;
+    } catch { /* 还没写出来 */ }
+    if (Date.now() >= deadline) return '';
+    Atomics.wait(tick, 0, 0, 100);
+  }
 }
 
 /** 载荷里的 atRestSecretKey 可能在嵌套对象里，递归找。 */
@@ -285,12 +374,29 @@ function findSecretKey(node, depth = 0) {
   return '';
 }
 
-function deriveKey(payloadJson) {
-  let payload;
+/** 从可能混着日志的文本里取出一个 JSON 对象；取不到返回 null。 */
+function extractJsonObject(text) {
+  const raw = String(text || '').replace(/^\uFEFF/, '').trim();
+  if (!raw) return null;
   try {
-    payload = JSON.parse(payloadJson);
+    const direct = JSON.parse(raw);
+    if (direct && typeof direct === 'object') return direct;
+  } catch { /* 继续尝试截取 */ }
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const sliced = JSON.parse(raw.slice(start, end + 1));
+    return sliced && typeof sliced === 'object' ? sliced : null;
   } catch {
-    throw new Error(`密钥载荷不是 JSON：${payloadJson.slice(0, 80)}…`);
+    return null;
+  }
+}
+
+function deriveKey(payloadText) {
+  const payload = extractJsonObject(payloadText);
+  if (!payload) {
+    throw new Error(`密钥载荷不是 JSON：${String(payloadText).slice(0, 80)}…`);
   }
   const secret = findSecretKey(payload);
   if (!secret) throw new Error('密钥载荷里没有 atRestSecretKey（客户端版本可能变了）');
@@ -591,6 +697,7 @@ async function main(argv) {
 
   const sealedKeyId = firstEnvelopeKeyId(info0);
   let encrypted = Boolean(sealedKeyId) || isSealed(info0?.auth?.accessToken);
+  let exeUsed = '';
 
   if (encrypted) {
     // 客户端可能装了多个（国内版 / 国际版），密钥未必相同 —— 按信封 keyId 认。
@@ -608,6 +715,7 @@ async function main(argv) {
 
     let opened = false;
     let firstError = null;
+    let usedExe = '';
     for (const exe of exeList) {
       try {
         const key = deriveKey(fetchKeyPayload(exe));
@@ -619,6 +727,7 @@ async function main(argv) {
         }
         openTree(info0, key);
         opened = true;
+        usedExe = exe;
         break;
       } catch (err) {
         firstError = firstError || err;
@@ -628,6 +737,7 @@ async function main(argv) {
       fail(`解密失败：${firstError ? firstError.message : '未知原因'}`);
       return 5;
     }
+    exeUsed = usedExe;
   }
 
   const exported = buildExport(info0);
@@ -675,6 +785,7 @@ async function main(argv) {
     file: toStdout ? null : outPath,
     authFile,
     encrypted,
+    exe: exeUsed || null,
     domain: exported.auth.domain,
     endpoint: endpointFor(exported.auth.domain),
     uid: exported.account.uid,
@@ -694,6 +805,7 @@ async function main(argv) {
     info(`  账号      ${exported.account.nickname || '-'} ${dim(`(${exported.account.uid || '无 uid'})`)}`
       + (exported.account.phoneNumber ? dim(` ${maskPhone(exported.account.phoneNumber)}`) : ''));
     info(`  登录域名  ${exported.auth.domain || '(空)'} ${dim('→ ' + summary.endpoint)}`);
+    if (summary.exe) info(`  客户端    ${path.basename(summary.exe)} ${dim(path.dirname(summary.exe))}`);
     if (exported.auth.enterpriseId) info(`  企业      ${exported.auth.enterpriseId}`);
     info(`  access    ${fmtTime(exported.auth.expiresAt)} 过期 ${dim(`(fp ${summary.accessFingerprint})`)}`);
     info(`  refresh   ${fmtTime(exported.auth.refreshExpiresAt)} 过期`);
