@@ -52,3 +52,18 @@ wb-token-export.cmd -o my-signin.json
 5. Select the JSON file that the tool wrote.
 
 magpie renews the token with WorkBuddy before it imports the account.
+
+## Troubleshooting
+
+### Error: "The key payload is not JSON"
+
+WorkBuddy 5.12 and later use a launcher at the install root. The launcher writes log lines to standard output. The line starts with `activation-log launch version=...`. The launcher also starts the real application as a child process, and the parent does not receive the standard output of the child process.
+
+The tool handles this condition. Version 1.0.1 and later do these steps:
+
+1. Use the real application at `versions\<version>\WorkBuddy-app.exe`. The tool does not use the launcher.
+2. Write the key payload to a temporary file. The tool does not read the key payload from standard output. The tool deletes the temporary file at the end.
+
+If the error occurs, update the tool, then run the tool again. To select the application file manually, use the option `--exe`.
+
+The tool reports the application file that it used. Look at the output line that starts with `客户端`, or at the key `exe` in the `--json` summary.

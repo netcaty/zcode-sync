@@ -28,7 +28,7 @@ const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const AAD_DOMAIN = Buffer.from('WB-AAD\0', 'ascii');
 const FIELD_FORMAT_ID = 'WBEV1'; // 字段级信封的标准格式 id
 const SYMMETRIC_SCHEME = 'sym-v1';
