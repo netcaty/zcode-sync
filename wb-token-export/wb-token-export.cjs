@@ -28,11 +28,18 @@ const os = require('node:os');
 const path = require('node:path');
 const https = require('node:https');
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const AAD_DOMAIN = Buffer.from('WB-AAD\0', 'ascii');
 const FIELD_FORMAT_ID = 'WBEV1'; // 字段级信封的标准格式 id
 const SYMMETRIC_SCHEME = 'sym-v1';
 const KEY_FETCH_TIMEOUT_MS = 20000;
+
+/**
+ * 安装根目录的 WorkBuddy.exe 是启动壳，它会把子进程的 cwd 换成
+ * `versions\<ver>`，`process.cwd()` 因此不是用户敲命令的地方。`.cmd`
+ * 用 WB_TOKEN_EXPORT_CWD 把真实 cwd 传进来；直接用 node 跑时它就是对的。
+ */
+const BASE_DIR = process.env.WB_TOKEN_EXPORT_CWD || process.cwd();
 
 // ── 终端输出 ────────────────────────────────────────────────────────────
 
@@ -276,8 +283,9 @@ function versionedAppExes(exe) {
 function listExes(explicit) {
   let found;
   if (explicit) {
-    if (!fs.existsSync(explicit)) throw new Error(`指定的可执行文件不存在：${explicit}`);
-    found = [explicit];
+    const full = path.resolve(BASE_DIR, explicit);
+    if (!fs.existsSync(full)) throw new Error(`指定的可执行文件不存在：${explicit}`);
+    found = [full];
   } else {
     found = candidatesFromRoots().filter((p) => fs.existsSync(p));
     if (!found.length) found = shallowScan();
@@ -523,8 +531,10 @@ function authDir() {
 /** 活动登录文件只有两个固定名字；带时间戳的是登出留下的快照，不参与。 */
 function resolveAuthFile(explicit) {
   if (explicit) {
-    if (!fs.existsSync(explicit)) throw new Error(`指定的登录文件不存在：${explicit}`);
-    return explicit;
+    // 相对路径按用户敲命令的目录解析，不是启动壳改过的 cwd
+    const full = path.resolve(BASE_DIR, explicit);
+    if (!fs.existsSync(full)) throw new Error(`指定的登录文件不存在：${explicit}`);
+    return full;
   }
   const dir = authDir();
   const names = ['workbuddy-desktop.info', 'workbuddy-desktop-ai.info'];
@@ -755,12 +765,12 @@ async function main(argv) {
   // 写出
   let outPath = opts.out;
   const toStdout = outPath === '-';
-  if (!outPath) outPath = path.resolve(process.cwd(), `workbuddy-signin-${stamp()}.json`);
+  if (!outPath) outPath = path.resolve(BASE_DIR, `workbuddy-signin-${stamp()}.json`);
   const text = `${JSON.stringify(exported, null, 2)}\n`;
   if (toStdout) {
     process.stdout.write(text);
   } else {
-    const full = path.resolve(outPath);
+    const full = path.resolve(BASE_DIR, outPath);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, text, { encoding: 'utf8', mode: 0o600 });
     try {

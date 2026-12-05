@@ -7,6 +7,11 @@ rem Uses system node when available, else WorkBuddy's bundled Electron as node.
 set "SCRIPT=%~dp0wb-token-export.cjs"
 set "CODE=1"
 
+rem The launcher at the install root re-spawns the real app and changes the child's
+rem cwd to versions\<ver>, so process.cwd() is not where the user typed the command.
+rem Pass the real cwd through the environment instead.
+set "WB_TOKEN_EXPORT_CWD=%CD%"
+
 if not exist "%SCRIPT%" (
   echo [x] missing %SCRIPT%
   goto :done
